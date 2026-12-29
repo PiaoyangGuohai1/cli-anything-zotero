@@ -1236,6 +1236,30 @@ def item() -> None:
     """Item inspection and rendering commands."""
 
 
+@item.command("metadata")
+@click.argument("query")
+@click.option("--limit", default=10, type=click.IntRange(1, 50))
+@click.pass_context
+def item_metadata(ctx: click.Context, query: str, limit: int) -> None:
+    """Search titles in a standalone --data-dir snapshot without app or session discovery."""
+    from cli_anything.zotero.utils import zotero_sqlite
+
+    directory = _current_cli_config(ctx).data_dir
+    if not directory or not 1 <= len(query.strip()) <= 200:
+        raise click.UsageError("Provide --data-dir and a title query of 1–200 characters")
+    db = Path(directory) / "zotero.sqlite"
+    if db.parent.is_symlink() or db.is_symlink() or not db.is_file():
+        raise click.ClickException("Expected a standalone SQLite snapshot")
+    for suffix in ("-wal", "-journal"):
+        sidecar = db.with_name(db.name + suffix)
+        if sidecar.is_symlink() or sidecar.exists():
+            raise click.ClickException("Use a closed snapshot without journals")
+    library = zotero_sqlite.default_library_id(db)
+    if library is None:
+        raise click.ClickException("No library in snapshot")
+    emit(ctx, zotero_sqlite.find_items_by_title(db, query, library_id=library, limit=limit, metadata_only=True))
+
+
 @item.command("list")
 @click.option("--limit", default=20, show_default=True, type=int)
 @click.pass_context

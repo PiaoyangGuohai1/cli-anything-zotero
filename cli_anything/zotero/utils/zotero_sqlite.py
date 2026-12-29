@@ -116,7 +116,7 @@ def connect_readonly(sqlite_path: Path | str) -> sqlite3.Connection:
             target = wal_snapshot(path) or path
         except Exception:
             target = path  # never worse than reading the main file alone
-    uri = f"file:{target.as_posix()}?mode=ro&immutable=1"
+    uri = target.as_uri() + "?mode=ro&immutable=1"
     connection = sqlite3.connect(uri, uri=True, timeout=1.0)
     connection.row_factory = sqlite3.Row
     return connection
@@ -544,6 +544,7 @@ def find_items_by_title(
     collection_id: int | None = None,
     limit: int = 20,
     exact_title: bool = False,
+    metadata_only: bool = False,
 ) -> list[dict[str, Any]]:
     query = query.strip()
     if not query:
@@ -573,14 +574,19 @@ def find_items_by_title(
         where.append("EXISTS (SELECT 1 FROM collectionItems ci WHERE ci.itemID = i.itemID AND ci.collectionID = ?)")
         params.append(collection_id)
     where.append("COALESCE(a.parentItemID, n.parentItemID, an.parentItemID) IS NULL")
-    if exact_title:
+    if metadata_only:
+        where.append("it.typeName NOT IN ('note', 'annotation', 'attachment')")
+        where.append(f"INSTR({title_expr}, ?) > 0")
+        params.append(query.lower())
+    elif exact_title:
         where.append(f"{title_expr} = ?")
         params.append(query.lower())
     else:
         where.append(f"{title_expr} LIKE ?")
         params.append(f"%{query.lower()}%")
+    columns = "key, typeName, title, DOI, date" if metadata_only else "*"
     sql = (
-        "SELECT * FROM ("
+        f"SELECT {columns} FROM ("
         + _base_item_select()
         + f"\nWHERE {' AND '.join(where)}\n) AS base\n"
         + """
@@ -599,6 +605,8 @@ def find_items_by_title(
     params.extend([query.lower(), f"{query.lower()}%", query.lower(), int(limit)])
     with closing(connect_readonly(sqlite_path)) as conn:
         rows = conn.execute(sql, params).fetchall()
+        if metadata_only:
+            return _as_dicts(rows)
         return [_normalize_item(conn, row, include_related=False) for row in rows]
 
 
