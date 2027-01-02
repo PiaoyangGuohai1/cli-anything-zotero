@@ -14,6 +14,7 @@ from typing import Any
 
 from cli_anything.zotero.core.discovery import RuntimeContext
 from cli_anything.zotero.utils import zotero_http, zotero_sqlite
+from cli_anything.zotero.utils.openai_api import redact_url as _redact_url
 
 
 _TREE_VIEW_ID_RE = re.compile(r"^[LC]\d+$")
@@ -317,37 +318,6 @@ def _normalize_url_for_dedupe(url: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), normalized_path, parsed.query, ""))
 
 
-def _redact_url(url: str) -> str:
-    raw = (url or "").strip()
-    if not raw:
-        return raw
-    try:
-        parsed = urllib.parse.urlsplit(raw)
-    except ValueError:
-        return raw.split("?", 1)[0] + ("?<redacted>" if "?" in raw else "")
-    hostname = parsed.hostname or ""
-    netloc = hostname
-    if ":" in hostname and not hostname.startswith("["):
-        netloc = f"[{hostname}]"
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    if port is not None and netloc:
-        netloc = f"{netloc}:{port}"
-    elif not netloc and parsed.netloc:
-        netloc = parsed.netloc.rsplit("@", 1)[-1]
-    query = "<redacted>" if parsed.query else ""
-    path = parsed.path
-    if "?" in path:
-        path = path.split("?", 1)[0]
-        query = "<redacted>"
-    rebuilt = urllib.parse.urlunsplit((parsed.scheme, netloc, path, query, ""))
-    if "?" in raw and not query and "?" not in rebuilt:
-        rebuilt = f"{rebuilt.split('#', 1)[0]}?<redacted>"
-    return rebuilt
-
-
 def _redact_error_text(text: str, *urls: str) -> str:
     cleaned = text or ""
     for raw_url in urls:
@@ -531,6 +501,19 @@ def _download_remote_pdf(url: str, *, delay_ms: int, timeout: int) -> bytes:
 
     current_url = url
     visited_urls: list[str] = [url]
+
+    def _advance_redirect(hop: int, location: str | None) -> str:
+        if not location:
+            raise RuntimeError(f"Attachment redirect missing Location header: {_redact_url(current_url)}")
+        if hop >= _MAX_REMOTE_REDIRECTS:
+            raise RuntimeError(f"Attachment download exceeded redirect limit ({_MAX_REMOTE_REDIRECTS}): {_redact_url(url)}")
+        next_url = urllib.parse.urljoin(current_url, location)
+        visited_urls.append(next_url)
+        if urllib.parse.urlsplit(current_url).scheme.lower() == "https" and urllib.parse.urlsplit(next_url).scheme.lower() != "https":
+            raise RuntimeError(f"Unsafe attachment redirect scheme downgrade: {_redact_url(next_url)}")
+        _validate_remote_url(next_url, allow_loopback=initial_is_loopback and _same_host_port(url, next_url))
+        return next_url
+
     for hop in range(_MAX_REMOTE_REDIRECTS + 1):
         request = urllib.request.Request(
             current_url,
@@ -539,25 +522,9 @@ def _download_remote_pdf(url: str, *, delay_ms: int, timeout: int) -> bytes:
         try:
             response = _open_single_hop(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
-            if exc.code in {301, 302, 303, 307, 308} and exc.headers is not None:
-                location = exc.headers.get("Location")
-                if location:
-                    if hop >= _MAX_REMOTE_REDIRECTS:
-                        raise RuntimeError(
-                            f"Attachment download exceeded redirect limit ({_MAX_REMOTE_REDIRECTS}): {_redact_url(url)}"
-                        ) from exc
-                    next_url = urllib.parse.urljoin(current_url, location)
-                    visited_urls.append(next_url)
-                    if urllib.parse.urlsplit(current_url).scheme.lower() == "https" and urllib.parse.urlsplit(next_url).scheme.lower() != "https":
-                        raise RuntimeError(
-                            f"Unsafe attachment redirect scheme downgrade: {_redact_url(next_url)}"
-                        ) from exc
-                    _validate_remote_url(
-                        next_url,
-                        allow_loopback=initial_is_loopback and _same_host_port(url, next_url),
-                    )
-                    current_url = next_url
-                    continue
+            if exc.code in {301, 302, 303, 307, 308} and exc.headers is not None and exc.headers.get("Location"):
+                current_url = _advance_redirect(hop, exc.headers.get("Location"))
+                continue
             raise RuntimeError(f"Attachment download returned HTTP {exc.code}: {_redact_url(current_url)}") from exc
         except urllib.error.URLError as exc:
             reason = _redact_error_text(str(exc.reason), *visited_urls)
@@ -567,22 +534,7 @@ def _download_remote_pdf(url: str, *, delay_ms: int, timeout: int) -> bytes:
             status = int(getattr(response, "status", None) or response.getcode())
             if status in {301, 302, 303, 307, 308}:
                 headers = getattr(response, "headers", None)
-                location = headers.get("Location") if headers is not None else None
-                if not location:
-                    raise RuntimeError(f"Attachment redirect missing Location header: {_redact_url(current_url)}")
-                if hop >= _MAX_REMOTE_REDIRECTS:
-                    raise RuntimeError(
-                        f"Attachment download exceeded redirect limit ({_MAX_REMOTE_REDIRECTS}): {_redact_url(url)}"
-                    )
-                next_url = urllib.parse.urljoin(current_url, location)
-                visited_urls.append(next_url)
-                if urllib.parse.urlsplit(current_url).scheme.lower() == "https" and urllib.parse.urlsplit(next_url).scheme.lower() != "https":
-                    raise RuntimeError(f"Unsafe attachment redirect scheme downgrade: {_redact_url(next_url)}")
-                _validate_remote_url(
-                    next_url,
-                    allow_loopback=initial_is_loopback and _same_host_port(url, next_url),
-                )
-                current_url = next_url
+                current_url = _advance_redirect(hop, headers.get("Location") if headers is not None else None)
                 continue
 
             if status != 200:
