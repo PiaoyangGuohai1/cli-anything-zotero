@@ -2671,6 +2671,45 @@ class WalSnapshotTests(unittest.TestCase):
         snap = zotero_sqlite.wal_snapshot(self.db)
         self.assertEqual(stat.S_IMODE(snap.parent.stat().st_mode), 0o700)
 
+    def test_degraded_fallback_marks_connection_potentially_stale(self):
+        self._write(3)
+        healthy = zotero_sqlite.connect_readonly(self.db)
+        try:
+            self.assertFalse(getattr(healthy, "potentially_stale", True))
+            self.assertTrue(getattr(healthy, "using_snapshot", False))
+        finally:
+            healthy.close()
+
+        with mock.patch.dict("os.environ", {zotero_sqlite.SNAPSHOT_ENV: "0"}):
+            disabled_conn = zotero_sqlite.connect_readonly(self.db)
+            try:
+                self.assertTrue(getattr(disabled_conn, "potentially_stale", False))
+                self.assertFalse(getattr(disabled_conn, "using_snapshot", True))
+            finally:
+                disabled_conn.close()
+
+        with mock.patch("cli_anything.zotero.utils.zotero_sqlite.wal_snapshot", side_effect=OSError("disk full")):
+            failed_conn = zotero_sqlite.connect_readonly(self.db)
+            try:
+                self.assertTrue(getattr(failed_conn, "potentially_stale", False))
+                self.assertFalse(getattr(failed_conn, "using_snapshot", True))
+            finally:
+                failed_conn.close()
+
+    def test_concurrent_wal_snapshot_builds_interlock_cleanly(self):
+        import concurrent.futures
+
+        self._write(6)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            snaps = list(pool.map(lambda _: zotero_sqlite.wal_snapshot(self.db), range(8)))
+        self.assertTrue(all(s is not None and s == snaps[0] for s in snaps))
+        snap = snaps[0]
+        assert snap is not None
+        meta = json.loads((snap.parent / "source.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(meta), 2)
+        leftovers = [p.name for p in snap.parent.iterdir() if p.name.startswith("build-")]
+        self.assertEqual(leftovers, [])
+
 
 _PREFS_JS = (
     b'// Mozilla User Preferences\n'
@@ -2838,3 +2877,549 @@ class PluginOfflineInstallTests(unittest.TestCase):
         self.assertTrue(payload["zotero_running"])
         self.assertIn("running CLI Bridge failed", payload["message"])
         self.assertIn("Quit Zotero and rerun", payload["message"])
+
+
+class _FakeHttpHeaders(dict):
+    def get(self, key, default=None):
+        for k, v in self.items():
+            if k.lower() == key.lower():
+                return v
+        return default
+
+
+class _FakeHttpResponse:
+    def __init__(self, chunks: list[bytes], *, status: int = 200, headers: dict[str, str] | None = None, url: str = ""):
+        self._buf = bytearray(b"".join(chunks))
+        self._pos = 0
+        self.status = status
+        self.headers = _FakeHttpHeaders(headers or {})
+        self._url = url
+        self.bytes_read = 0
+        self.closed = False
+
+    def getcode(self) -> int:
+        return self.status
+
+    def geturl(self) -> str:
+        return self._url
+
+    def read(self, amt: int | None = None) -> bytes:
+        if self._pos >= len(self._buf):
+            return b""
+        if amt is None or amt < 0:
+            end = len(self._buf)
+        else:
+            end = min(len(self._buf), self._pos + amt)
+        data = bytes(self._buf[self._pos:end])
+        self._pos = end
+        self.bytes_read += len(data)
+        return data
+
+    def close(self) -> None:
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+class _StreamingOversizedResponse(_FakeHttpResponse):
+    """Simulates a large remote stream without pre-allocating more than one chunk."""
+
+    def __init__(self, total_size: int, *, headers: dict[str, str] | None = None, url: str = ""):
+        super().__init__([], status=200, headers=headers, url=url)
+        self._total_size = total_size
+
+    def read(self, amt: int | None = None) -> bytes:
+        remaining = self._total_size - self._pos
+        if remaining <= 0:
+            return b""
+        take = remaining if (amt is None or amt < 0) else min(remaining, amt)
+        prefix = b""
+        if self._pos == 0:
+            hdr = b"%PDF-1.4\n"
+            prefix = hdr[:take]
+            take -= len(prefix)
+        chunk = prefix + (b"A" * take)
+        self._pos += len(chunk)
+        self.bytes_read += len(chunk)
+        return chunk
+
+
+class AttachmentImportHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.env = create_sample_environment(Path(self.tmpdir.name))
+        self.runtime = discovery.build_runtime_context(
+            data_dir=str(self.env["data_dir"]),
+            profile_dir=str(self.env["profile_dir"]),
+            executable=str(self.env["executable"]),
+        )
+
+    def test_perform_attachment_upload_never_hashes_pdfs_or_large_files_and_avoids_empty_key_collision(self):
+        import hashlib
+
+        large_size = 52_428_801
+        # Build one in-memory 50MiB+1B mock PDF payload without hashing or disk I/O
+        large_pdf = b"%PDF-1.4\n" + (b"x" * (large_size - 16)) + b"\n%%EOF\n"
+        self.assertEqual(len(large_pdf), large_size)
+        small_pdf = sample_pdf_bytes("small-no-hash")
+
+        path_small_1 = Path(self.tmpdir.name) / "small1.pdf"
+        path_small_2 = Path(self.tmpdir.name) / "small2.pdf"
+        path_large_1 = Path(self.tmpdir.name) / "large1.pdf"
+        path_large_2 = Path(self.tmpdir.name) / "large2.pdf"
+
+        fake_files = {
+            str(path_small_1.resolve()): (small_pdf, path_small_1.resolve().as_uri()),
+            str(path_small_2.resolve()): (small_pdf, path_small_2.resolve().as_uri()),
+            str(path_large_1.resolve()): (large_pdf, path_large_1.resolve().as_uri()),
+            str(path_large_2.resolve()): (large_pdf, path_large_2.resolve().as_uri()),
+        }
+
+        def fake_read_local(path_text: str, *args, **kwargs):
+            key = str(Path(path_text).expanduser().resolve())
+            return fake_files[key]
+
+        dummy_digest = mock.Mock()
+        dummy_digest.hexdigest.return_value = "0" * 64
+
+        plans = [
+            {
+                "index": 0,
+                "attachments": [
+                    {"source_type": "file", "source": str(path_small_1), "title": "S1", "delay_ms": 0, "timeout": 10},
+                    {"source_type": "file", "source": str(path_small_1), "title": "S1-dup-path", "delay_ms": 0, "timeout": 10},
+                    {"source_type": "file", "source": str(path_small_2), "title": "S2-same-small-bytes", "delay_ms": 0, "timeout": 10},
+                    {"source_type": "file", "source": str(path_large_1), "title": "L1", "delay_ms": 0, "timeout": 10},
+                    {"source_type": "file", "source": str(path_large_1), "title": "L1-dup-path", "delay_ms": 0, "timeout": 10},
+                    {"source_type": "file", "source": str(path_large_2), "title": "L2-distinct-large", "delay_ms": 0, "timeout": 10},
+                ],
+            }
+        ]
+
+        with mock.patch.object(hashlib, "sha256", return_value=dummy_digest) as sha256_spy, \
+                mock.patch.object(hashlib, "new", return_value=dummy_digest) as hash_new_spy, \
+                mock.patch("cli_anything.zotero.core.imports._read_local_pdf", side_effect=fake_read_local), \
+                mock.patch("cli_anything.zotero.utils.zotero_http.connector_save_attachment") as save_attachment:
+            summary, results = imports_mod._perform_attachment_upload(
+                self.runtime,
+                session_id="sess-no-hash",
+                connector_items=[{"id": "item-1", "title": "Paper"}],
+                plans=plans,
+            )
+
+        self.assertEqual(sha256_spy.call_count, 0, "hashlib.sha256 must never be called on PDF attachments")
+        self.assertEqual(hash_new_spy.call_count, 0, "hashlib.new must never be called on PDF attachments")
+        # S1 uploaded, S1-dup-path skipped, S2-same-small-bytes skipped, L1 uploaded, L1-dup-path skipped, L2 uploaded!
+        self.assertEqual(summary["created_count"], 3)
+        self.assertEqual(summary["skipped_count"], 3)
+        self.assertEqual(summary["failed_count"], 0)
+        self.assertEqual(save_attachment.call_count, 3)
+        self.assertEqual(
+            [r["status"] for r in results],
+            ["created", "skipped_duplicate", "skipped_duplicate", "created", "skipped_duplicate", "created"],
+        )
+
+    def test_local_attachment_confines_to_import_root(self):
+        job_dir = Path(self.tmpdir.name) / "import_job"
+        outside_dir = Path(self.tmpdir.name) / "outside_dir"
+        job_dir.mkdir()
+        outside_dir.mkdir()
+        outside_pdf = outside_dir / "secret.pdf"
+        outside_pdf.write_bytes(sample_pdf_bytes("outside"))
+        inside_pdf = job_dir / "inside.pdf"
+        inside_pdf.write_bytes(sample_pdf_bytes("inside"))
+
+        attachments = [
+            {"path": "../outside_dir/secret.pdf"},
+            {"path": str(outside_pdf)},
+            {"path": str(inside_pdf)},
+        ]
+        if os.name != "nt":
+            escape_link = job_dir / "escape.pdf"
+            escape_link.symlink_to(outside_pdf)
+            attachments.append({"path": str(escape_link)})
+
+        json_path = job_dir / "items.json"
+        json_path.write_text(
+            json.dumps([{"itemType": "journalArticle", "title": "Confined", "attachments": attachments}]),
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(self.runtime, "connector_available", True), \
+                mock.patch("cli_anything.zotero.utils.zotero_http.connector_save_items"), \
+                mock.patch("cli_anything.zotero.utils.zotero_http.connector_update_session"), \
+                mock.patch("cli_anything.zotero.utils.zotero_http.connector_save_attachment") as save_attachment:
+            payload = imports_mod.import_json(self.runtime, json_path, collection_ref="C1")
+
+        self.assertEqual(save_attachment.call_count, 1)
+        self.assertEqual(payload["attachment_summary"]["created_count"], 1)
+        self.assertEqual(payload["attachment_summary"]["failed_count"], len(attachments) - 1)
+
+    def test_remote_attachment_validates_scheme_host_redirects_bounds_truncation_and_redacts_tokens(self):
+        import urllib.error
+
+        # 1) Disallowed schemes and unsafe hosts: zero network calls, tokens redacted
+        bad_urls = [
+            ("ftp://files.example.org/paper.pdf?token=FTP_TOK_SECRET", "FTP_TOK_SECRET"),
+            ("file:///etc/passwd?sig=FILE_TOK_SECRET", "FILE_TOK_SECRET"),
+            ("http://169.254.169.254/latest/meta-data/?api_key=IMDS_TOK_SECRET", "IMDS_TOK_SECRET"),
+            ("http://10.20.30.40/internal.pdf?auth=RFC1918_TOK_SECRET", "RFC1918_TOK_SECRET"),
+        ]
+        for bad_url, secret in bad_urls:
+            plans = [
+                {
+                    "index": 0,
+                    "attachments": [
+                        {"source_type": "url", "source": bad_url, "title": "PDF", "delay_ms": 0, "timeout": 5}
+                    ],
+                }
+            ]
+            with mock.patch("urllib.request.urlopen", side_effect=AssertionError("must not touch network")), \
+                    mock.patch("cli_anything.zotero.utils.zotero_http.connector_save_attachment") as save_attachment:
+                summary, results = imports_mod._perform_attachment_upload(
+                    self.runtime,
+                    session_id="sess-bad-url",
+                    connector_items=[{"id": "item-1", "title": "Paper"}],
+                    plans=plans,
+                )
+            self.assertEqual(save_attachment.call_count, 0)
+            self.assertEqual(summary["failed_count"], 1)
+            serialized = json.dumps(results)
+            self.assertNotIn(secret, serialized, f"Leaked query token {secret} for {bad_url}")
+
+        # 2) Unsafe redirect (public HTTPS -> loopback Zotero port with token): blocked before 2nd hop, tokens redacted
+        redirect_resp = _FakeHttpResponse(
+            [],
+            status=302,
+            headers={"Location": "http://127.0.0.1:23119/api/users/0?leak=REDIR_TOK_88"},
+            url="https://publisher.example.org/paper.pdf?sig=ORIG_TOK_99",
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=[redirect_resp]) as urlopen_mock, \
+                mock.patch("cli_anything.zotero.utils.zotero_http.connector_save_attachment") as save_attachment:
+            summary, results = imports_mod._perform_attachment_upload(
+                self.runtime,
+                session_id="sess-redir",
+                connector_items=[{"id": "item-1", "title": "Paper"}],
+                plans=[
+                    {
+                        "index": 0,
+                        "attachments": [
+                            {
+                                "source_type": "url",
+                                "source": "https://publisher.example.org/paper.pdf?sig=ORIG_TOK_99",
+                                "title": "PDF",
+                                "delay_ms": 0,
+                                "timeout": 5,
+                            }
+                        ],
+                    }
+                ],
+            )
+        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(save_attachment.call_count, 0)
+        self.assertEqual(summary["failed_count"], 1)
+        redir_text = json.dumps(results)
+        self.assertNotIn("ORIG_TOK_99", redir_text)
+        self.assertNotIn("REDIR_TOK_88", redir_text)
+
+        # 3) Oversized Content-Length, oversized chunked stream, truncated PDF, and HTTPError with token
+        oversized_header_resp = _FakeHttpResponse(
+            [sample_pdf_bytes("ignored")],
+            status=200,
+            headers={"Content-Length": "52428801"},
+        )
+        oversized_stream_resp = _StreamingOversizedResponse(53_000_000)
+        truncated_eof_resp = _FakeHttpResponse([b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\n"], status=200)
+        truncated_len_resp = _FakeHttpResponse(
+            [sample_pdf_bytes("short")],
+            status=200,
+            headers={"Content-Length": "999999"},
+        )
+        http_err = urllib.error.HTTPError(
+            "https://cdn.example.org/paper.pdf?access_token=HTTPERR_TOK_77",
+            403,
+            "Forbidden for https://cdn.example.org/paper.pdf?access_token=HTTPERR_TOK_77",
+            hdrs=None,
+            fp=None,
+        )
+
+        cases = [
+            ("https://cdn.example.org/h1.pdf?token=CL_TOK_11", oversized_header_resp, "CL_TOK_11"),
+            ("https://cdn.example.org/h2.pdf?token=STR_TOK_22", oversized_stream_resp, "STR_TOK_22"),
+            ("https://cdn.example.org/h3.pdf?token=EOF_TOK_33", truncated_eof_resp, "EOF_TOK_33"),
+            ("https://cdn.example.org/h4.pdf?token=LEN_TOK_44", truncated_len_resp, "LEN_TOK_44"),
+            ("https://cdn.example.org/h5.pdf?access_token=HTTPERR_TOK_77", http_err, "HTTPERR_TOK_77"),
+        ]
+        for target_url, mocked_effect, secret in cases:
+            effect = [mocked_effect]
+            with mock.patch("urllib.request.urlopen", side_effect=effect), \
+                    mock.patch("cli_anything.zotero.utils.zotero_http.connector_save_attachment") as save_attachment:
+                summary, results = imports_mod._perform_attachment_upload(
+                    self.runtime,
+                    session_id="sess-bounds",
+                    connector_items=[{"id": "item-1", "title": "Paper"}],
+                    plans=[
+                        {
+                            "index": 0,
+                            "attachments": [
+                                {"source_type": "url", "source": target_url, "title": "PDF", "delay_ms": 0, "timeout": 5}
+                            ],
+                        }
+                    ],
+                )
+            self.assertEqual(save_attachment.call_count, 0)
+            self.assertEqual(summary["failed_count"], 1)
+            self.assertNotIn(secret, json.dumps(results))
+
+        self.assertEqual(oversized_header_resp.bytes_read, 0)
+        self.assertLessEqual(oversized_stream_resp.bytes_read, 52_428_800 + 65536)
+
+        # 4) Real local loopback HTTP server test exercising _NO_REDIRECT_OPENER per-hop validation
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        seen_paths: list[str] = []
+
+        class _LocalRedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # noqa: ANN001
+                return
+
+            def do_GET(self):  # noqa: N802
+                seen_paths.append(self.path)
+                if self.path.startswith("/ unsafe".replace(" ", "")):
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/connector/ping?tok=LOOP_SECRET_66")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/safe-redir"):
+                    self.send_response(302)
+                    self.send_header("Location", "/downloads/ok.pdf")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/downloads/ok.pdf":
+                    pdf = sample_pdf_bytes("redir-ok")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/pdf")
+                    self.send_header("Content-Length", str(len(pdf)))
+                    self.end_headers()
+                    self.wfile.write(pdf)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _LocalRedirectHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            with self.assertRaises(RuntimeError) as redir_exc:
+                imports_mod._download_remote_pdf(
+                    f"http://127.0.0.1:{port}/unsafe?sig=INIT_SECRET_55",
+                    delay_ms=0,
+                    timeout=5,
+                )
+            self.assertEqual(seen_paths, ["/unsafe?sig=INIT_SECRET_55"])
+            self.assertNotIn("INIT_SECRET_55", str(redir_exc.exception))
+            self.assertNotIn("LOOP_SECRET_66", str(redir_exc.exception))
+
+            seen_paths.clear()
+            ok_bytes = imports_mod._download_remote_pdf(
+                f"http://127.0.0.1:{port}/safe-redir",
+                delay_ms=0,
+                timeout=5,
+            )
+            self.assertTrue(ok_bytes.startswith(b"%PDF-"))
+            self.assertEqual(seen_paths, ["/safe-redir", "/downloads/ok.pdf"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
+    def test_bibtex_nested_braces_macros_and_ambiguity(self):
+        nested_bib = (
+            "@article{first,\n"
+            "  title = {Deep learning with\n"
+            "@decorator{inner} syntax},\n"
+            "  year = {2025}\n"
+            "}\n"
+            "@article{second,\n"
+            "  title = {Clean second entry},\n"
+            "  year = {2026}\n"
+            "}\n"
+        )
+        entries = imports_mod._split_bibtex_entries(nested_bib)
+        self.assertEqual(len(entries), 2)
+        self.assertIn("@decorator{inner}", entries[0])
+        self.assertIn("@article{second", entries[1])
+
+        macro_bib_path = Path(self.tmpdir.name) / "macros.bib"
+        macro_bib = (
+            '@string{nm = "Nature Methods"}\n'
+            "@article{a, title={First}, journal=nm}\n"
+            "@article{b, title={Second}, journal=nm}\n"
+        )
+        macro_bib_path.write_text(macro_bib, encoding="utf-8")
+        imported_batches: list[str] = []
+
+        def fake_import(port, content, *, session_id=None, content_type="text/plain", timeout=120):
+            imported_batches.append(content)
+            return [{"key": "K1", "title": "First"}, {"key": "K2", "title": "Second"}]
+
+        with mock.patch.object(self.runtime, "connector_available", True), \
+                mock.patch("cli_anything.zotero.utils.zotero_http.connector_import_text", side_effect=fake_import), \
+                mock.patch("cli_anything.zotero.utils.zotero_http.connector_update_session"):
+            payload = imports_mod.import_file(self.runtime, macro_bib_path, collection_ref="C1")
+
+        self.assertEqual(len(imported_batches), 1, "BibTeX with @string macros must preserve whole-batch parsing")
+        self.assertIn('@string{nm = "Nature Methods"}', imported_batches[0])
+        self.assertEqual(payload["imported_count"], 2)
+
+        unbalanced_bib = "@article{broken,\n  title = {Unclosed brace\n@article{next, title={Two}}\n"
+        with self.assertRaises(RuntimeError):
+            imports_mod._split_bibtex_entries(unbalanced_bib)
+
+
+class JSBridgeAndOpenAIHardeningTests(unittest.TestCase):
+    def _capture_js(self, method_name: str, *args, **kwargs) -> str:
+        captured: dict[str, str] = {}
+
+        def fake_exec(client_self, code: str, **kw):
+            captured["code"] = code
+            return {"ok": True, "data": {"ok": True, "key": "K1"}, "error": None}
+
+        with mock.patch.object(jsbridge.JSBridgeClient, "execute_js", fake_exec):
+            getattr(jsbridge.JSBridgeClient(), method_name)(*args, **kwargs)
+        return captured["code"]
+
+    def test_js_bridge_serializes_parameters_via_json_dumps(self):
+        tricky = "quote'\"\\backslash\nnewline\u2028sep"
+        expected_literal = jsbridge._js(tricky)
+
+        doi_js = self._capture_js("import_from_doi", tricky, collection_key=tricky, tags=[tricky])
+        self.assertIn(expected_literal, doi_js)
+        self.assertNotIn("\nnewline", doi_js)
+
+        search_js = self._capture_js("search_fulltext", tricky)
+        self.assertIn(expected_literal, search_js)
+
+        coll_js = self._capture_js("create_collection", tricky, parent_key=tricky)
+        self.assertIn(expected_literal, coll_js)
+
+    def test_applescript_uses_private_per_call_tempdir_and_cleans_up_on_error(self):
+        import stat
+
+        seen_dirs: list[Path] = []
+        seen_modes: list[int] = []
+
+        def fake_run_ok(cmd, **kwargs):
+            # JS payload is passed as discrete argv to osascript rather than interpolated into AppleScript source
+            self.assertNotIn("putContentsAsync", cmd[2])
+            js_payload = cmd[3]
+            import re
+
+            m = re.search(r'putContentsAsync\("([^"]+)"', js_payload)
+            self.assertIsNotNone(m, f"Expected JSON-serialized result file path in JS payload: {js_payload}")
+            result_path = Path(m.group(1))
+            self.assertNotEqual(result_path.parent.resolve(), Path(tempfile.gettempdir()).resolve())
+            seen_dirs.append(result_path.parent)
+            if os.name != "nt":
+                seen_modes.append(stat.S_IMODE(result_path.parent.stat().st_mode))
+            result_path.write_text(json.dumps({"hello": "bridge"}), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("sys.platform", "darwin"), \
+                mock.patch("cli_anything.zotero.core.jsbridge.subprocess.run", side_effect=fake_run_ok):
+            res = jsbridge._execute_applescript("return {hello: 'bridge'};", wait_seconds=1, capture=True)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["data"], {"hello": "bridge"})
+        self.assertEqual(len(seen_dirs), 1)
+        if os.name != "nt":
+            self.assertEqual(seen_modes[0], 0o700)
+        self.assertFalse(seen_dirs[0].exists(), "Private temp dir must be cleaned up after success")
+
+        error_dirs: list[Path] = []
+
+        def fake_run_boom(cmd, **kwargs):
+            import re
+
+            m = re.search(r'putContentsAsync\("([^"]+)"', cmd[3])
+            self.assertIsNotNone(m)
+            result_path = Path(m.group(1))
+            error_dirs.append(result_path.parent)
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=2)
+
+        with mock.patch("sys.platform", "darwin"), \
+                mock.patch("cli_anything.zotero.core.jsbridge.subprocess.run", side_effect=fake_run_boom):
+            err_res = jsbridge._execute_applescript("return 1;", wait_seconds=1, capture=True)
+
+        self.assertFalse(err_res["ok"])
+        self.assertEqual(len(error_dirs), 1)
+        self.assertFalse(error_dirs[0].exists(), "Private temp dir must be cleaned up in finally on error")
+
+    def test_openai_api_redacts_sensitive_error_bodies_and_keeps_env_url_override(self):
+        import io
+        import urllib.error
+
+        override_url = "http://127.0.0.1:3425/v1/chat/completions"
+        caller_key = "caller-secret-key-9999"
+        err_body = json.dumps(
+            {
+                "error": {
+                    "message": (
+                        f"Upstream rejected key sk-proj-UPSTREAMSECRET123456 "
+                        f"and Authorization: Bearer BEARER_TOK_789 for {caller_key}"
+                    ),
+                    "api_key": "RAW_FIELD_SECRET_321",
+                }
+            }
+        ).encode("utf-8")
+        seen_urls: list[str] = []
+
+        def fake_urlopen_http_err(request, timeout=60):
+            seen_urls.append(request.full_url)
+            raise urllib.error.HTTPError(
+                override_url,
+                401,
+                "Unauthorized",
+                hdrs=None,
+                fp=io.BytesIO(err_body),
+            )
+
+        with mock.patch.dict(os.environ, {"CLI_ANYTHING_ZOTERO_OPENAI_URL": override_url}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_http_err):
+            with self.assertRaises(RuntimeError) as ctx:
+                openai_api.create_text_response(
+                    api_key=caller_key,
+                    model="deepseek-test",
+                    instructions="sys",
+                    input_text="hello",
+                )
+
+        self.assertEqual(seen_urls, [override_url])
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 401", msg)
+        for secret in ("UPSTREAMSECRET123456", "BEARER_TOK_789", "RAW_FIELD_SECRET_321", caller_key):
+            self.assertNotIn(secret, msg)
+
+        def fake_urlopen_url_err(request, timeout=60):
+            raise urllib.error.URLError("Failed connecting to http://127.0.0.1:3425/v1/chat?api_key=URL_QUERY_SECRET_55")
+
+        with mock.patch.dict(os.environ, {"CLI_ANYTHING_ZOTERO_OPENAI_URL": override_url}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_url_err):
+            with self.assertRaises(RuntimeError) as ctx2:
+                openai_api.create_text_response(
+                    api_key=caller_key,
+                    model="deepseek-test",
+                    instructions="sys",
+                    input_text="hello",
+                )
+        self.assertNotIn("URL_QUERY_SECRET_55", str(ctx2.exception))

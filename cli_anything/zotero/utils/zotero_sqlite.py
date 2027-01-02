@@ -8,11 +8,13 @@ import random
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
-from contextlib import closing
+import threading
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from urllib.parse import unquote, urlparse
 
 
@@ -27,6 +29,39 @@ class AmbiguousReferenceError(RuntimeError):
 
 SNAPSHOT_ENV = "CLI_ANYTHING_ZOTERO_SQLITE_SNAPSHOT"
 CACHE_DIR_ENV = "CLI_ANYTHING_ZOTERO_CACHE_DIR"
+_SNAPSHOT_THREAD_LOCK = threading.Lock()
+
+
+class StandaloneSnapshotError(RuntimeError):
+    """Raised when a standalone --data-dir snapshot check fails."""
+
+
+class ReadOnlyConnection(sqlite3.Connection):
+    """Read-only SQLite connection carrying WAL snapshot/staleness state."""
+
+    using_snapshot: bool = False
+    potentially_stale: bool = False
+    degraded_reason: str | None = None
+
+
+@contextmanager
+def _snapshot_lock(root: Path) -> Iterator[None]:
+    with _SNAPSHOT_THREAD_LOCK:
+        if os.name == "nt":
+            yield
+            return
+        import fcntl
+
+        lock_path = root / ".snapshot.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def snapshot_root() -> Path:
@@ -70,39 +105,43 @@ def wal_snapshot(path: Path, *, attempts: int = 3) -> Path | None:
     root = snapshot_root() / hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
     snap = root / "zotero.sqlite"
     meta = root / "source.json"
-    for _ in range(attempts):
-        sig = [_file_sig(path), _file_sig(wal)]
-        if sig[0] is None:
-            return None
-        if not (sig[1] or [0])[0]:
-            return None  # Zotero checkpointed and truncated the WAL meanwhile
-        try:
-            if snap.exists() and json.loads(meta.read_text(encoding="utf-8")) == sig:
-                return snap
-        except (OSError, ValueError):
-            pass
-        root.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(root, 0o700)  # the copy holds the whole library
-        except OSError:
-            pass
-        build = Path(tempfile.mkdtemp(prefix="build-", dir=root))
-        try:
-            shutil.copyfile(path, build / "zotero.sqlite")
-            shutil.copyfile(wal, build / "zotero.sqlite-wal")
-            if [_file_sig(path), _file_sig(wal)] != sig:
-                continue  # Zotero wrote during the copy; take it again
-            conn = sqlite3.connect(build / "zotero.sqlite", isolation_level=None)
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)  # the copy holds the whole library
+    except OSError:
+        pass
+    with _snapshot_lock(root):
+        for _ in range(attempts):
+            sig = [_file_sig(path), _file_sig(wal)]
+            if sig[0] is None:
+                return None
+            if not (sig[1] or [0])[0]:
+                return None  # Zotero checkpointed and truncated the WAL meanwhile
             try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                conn.execute("PRAGMA journal_mode=DELETE")
+                if snap.exists() and meta.exists() and json.loads(meta.read_text(encoding="utf-8")) == sig:
+                    return snap
+            except (OSError, ValueError):
+                pass
+            build = Path(tempfile.mkdtemp(prefix="build-", dir=root))
+            try:
+                shutil.copyfile(path, build / "zotero.sqlite")
+                shutil.copyfile(wal, build / "zotero.sqlite-wal")
+                if [_file_sig(path), _file_sig(wal)] != sig:
+                    continue  # Zotero wrote during the copy; take it again
+                conn = sqlite3.connect(build / "zotero.sqlite", isolation_level=None)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    conn.execute("PRAGMA journal_mode=DELETE")
+                finally:
+                    conn.close()
+                meta_tmp = build / "source.json"
+                meta_tmp.write_text(json.dumps(sig), encoding="utf-8")
+                meta.unlink(missing_ok=True)
+                os.replace(build / "zotero.sqlite", snap)
+                os.replace(meta_tmp, meta)
+                return snap
             finally:
-                conn.close()
-            os.replace(build / "zotero.sqlite", snap)
-            meta.write_text(json.dumps(sig), encoding="utf-8")
-            return snap
-        finally:
-            shutil.rmtree(build, ignore_errors=True)
+                shutil.rmtree(build, ignore_errors=True)
     return None
 
 
@@ -110,15 +149,35 @@ def connect_readonly(sqlite_path: Path | str) -> sqlite3.Connection:
     path = Path(sqlite_path).resolve()
     if not path.exists():
         raise FileNotFoundError(f"Zotero database not found: {path}")
+    wal = path.with_name(path.name + "-wal")
     target = path
-    if os.environ.get(SNAPSHOT_ENV, "").strip() != "0":
+    using_snapshot = False
+    potentially_stale = False
+    degraded_reason: str | None = None
+    if os.environ.get(SNAPSHOT_ENV, "").strip() == "0":
+        if (_file_sig(wal) or [0])[0]:
+            potentially_stale = True
+            degraded_reason = "snapshot_disabled_with_active_wal"
+    else:
         try:
-            target = wal_snapshot(path) or path
-        except Exception:
+            snap = wal_snapshot(path)
+            if snap is not None:
+                target = snap
+                using_snapshot = True
+            elif (_file_sig(wal) or [0])[0]:
+                potentially_stale = True
+                degraded_reason = "snapshot_unavailable_with_active_wal"
+        except Exception as exc:
             target = path  # never worse than reading the main file alone
+            if (_file_sig(wal) or [0])[0]:
+                potentially_stale = True
+                degraded_reason = f"snapshot_error:{type(exc).__name__}"
     uri = target.as_uri() + "?mode=ro&immutable=1"
-    connection = sqlite3.connect(uri, uri=True, timeout=1.0)
+    connection = sqlite3.connect(uri, uri=True, timeout=1.0, factory=ReadOnlyConnection)
     connection.row_factory = sqlite3.Row
+    connection.using_snapshot = using_snapshot
+    connection.potentially_stale = potentially_stale
+    connection.degraded_reason = degraded_reason
     return connection
 
 
@@ -218,14 +277,25 @@ def resolve_library(sqlite_path: Path | str, ref: str | int) -> Optional[dict[st
     return dict(row) if row else None
 
 
-def default_library_id(sqlite_path: Path | str) -> Optional[int]:
-    libraries = fetch_libraries(sqlite_path)
-    if not libraries:
+def _default_library_id_on_conn(conn: sqlite3.Connection) -> Optional[int]:
+    rows = conn.execute(
+        """
+        SELECT libraryID, type
+        FROM libraries
+        ORDER BY libraryID
+        """
+    ).fetchall()
+    if not rows:
         return None
-    for library in libraries:
-        if library["type"] == "user":
-            return int(library["libraryID"])
-    return int(libraries[0]["libraryID"])
+    for row in rows:
+        if row["type"] == "user":
+            return int(row["libraryID"])
+    return int(rows[0]["libraryID"])
+
+
+def default_library_id(sqlite_path: Path | str) -> Optional[int]:
+    with closing(connect_readonly(sqlite_path)) as conn:
+        return _default_library_id_on_conn(conn)
 
 
 def fetch_collections(sqlite_path: Path | str, library_id: int | None = None) -> list[dict[str, Any]]:
@@ -482,6 +552,8 @@ def _normalize_item(conn: sqlite3.Connection, row: sqlite3.Row, include_related:
     item["hasPdf"] = bool(has_pdf) if has_pdf is not None else False
     if item.get("DOI") is None:
         item["DOI"] = ""
+    if getattr(conn, "potentially_stale", False):
+        item["potentiallyStale"] = True
     item["fields"] = _fetch_item_fields(conn, int(row["itemID"])) if include_related else {}
     item["creators"] = _fetch_item_creators(conn, int(row["itemID"])) if include_related else []
     item["tags"] = _fetch_item_tags(conn, int(row["itemID"])) if include_related else []
@@ -536,8 +608,8 @@ def fetch_items(
         return [_normalize_item(conn, row, include_related=False) for row in rows]
 
 
-def find_items_by_title(
-    sqlite_path: Path | str,
+def _find_items_by_title_on_conn(
+    conn: sqlite3.Connection,
     query: str,
     *,
     library_id: int | None = None,
@@ -603,11 +675,97 @@ def find_items_by_title(
         """
     )
     params.extend([query.lower(), f"{query.lower()}%", query.lower(), int(limit)])
+    rows = conn.execute(sql, params).fetchall()
+    if metadata_only:
+        return _as_dicts(rows)
+    return [_normalize_item(conn, row, include_related=False) for row in rows]
+
+
+def find_items_by_title(
+    sqlite_path: Path | str,
+    query: str,
+    *,
+    library_id: int | None = None,
+    collection_id: int | None = None,
+    limit: int = 20,
+    exact_title: bool = False,
+    metadata_only: bool = False,
+) -> list[dict[str, Any]]:
+    query = query.strip()
+    if not query:
+        return []
     with closing(connect_readonly(sqlite_path)) as conn:
-        rows = conn.execute(sql, params).fetchall()
-        if metadata_only:
-            return _as_dicts(rows)
-        return [_normalize_item(conn, row, include_related=False) for row in rows]
+        return _find_items_by_title_on_conn(
+            conn,
+            query,
+            library_id=library_id,
+            collection_id=collection_id,
+            limit=limit,
+            exact_title=exact_title,
+            metadata_only=metadata_only,
+        )
+
+
+def _check_no_snapshot_sidecars(db: Path) -> None:
+    for suffix in ("-wal", "-journal"):
+        sidecar = db.with_name(db.name + suffix)
+        if sidecar.is_symlink() or sidecar.exists():
+            raise StandaloneSnapshotError("Use a closed snapshot without journals")
+
+
+def query_standalone_snapshot_metadata(
+    db_path: Path | str,
+    query: str,
+    *,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Query standalone snapshot metadata on a single pinned read-only open."""
+    db = Path(os.path.abspath(os.fspath(Path(db_path))))
+    if db.parent.is_symlink() or db.is_symlink():
+        raise StandaloneSnapshotError("Expected a standalone SQLite snapshot")
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(db, open_flags)
+    except OSError as exc:
+        raise StandaloneSnapshotError("Expected a standalone SQLite snapshot") from exc
+
+    conn: sqlite3.Connection | None = None
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise StandaloneSnapshotError("Expected a standalone SQLite snapshot")
+        _check_no_snapshot_sidecars(db)
+
+        uri = db.as_uri() + "?mode=ro&immutable=1"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0, factory=ReadOnlyConnection)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA schema_version").fetchone()
+
+        try:
+            st_after = os.lstat(db)
+        except OSError as exc:
+            raise StandaloneSnapshotError("Expected a standalone SQLite snapshot") from exc
+        if (
+            stat.S_ISLNK(st_after.st_mode)
+            or (st_after.st_dev, st_after.st_ino) != (st_fd.st_dev, st_fd.st_ino)
+        ):
+            raise StandaloneSnapshotError("Expected a standalone SQLite snapshot")
+        _check_no_snapshot_sidecars(db)
+
+        library = _default_library_id_on_conn(conn)
+        if library is None:
+            raise StandaloneSnapshotError("No library in snapshot")
+        return _find_items_by_title_on_conn(
+            conn,
+            query,
+            library_id=library,
+            limit=limit,
+            metadata_only=True,
+        )
+    finally:
+        if conn is not None:
+            conn.close()
+        os.close(fd)
 
 
 def resolve_item(sqlite_path: Path | str, ref: str | int, *, library_id: int | None = None) -> Optional[dict[str, Any]]:

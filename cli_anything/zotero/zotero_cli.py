@@ -1248,16 +1248,11 @@ def item_metadata(ctx: click.Context, query: str, limit: int) -> None:
     if not directory or not 1 <= len(query.strip()) <= 200:
         raise click.UsageError("Provide --data-dir and a title query of 1–200 characters")
     db = Path(directory) / "zotero.sqlite"
-    if db.parent.is_symlink() or db.is_symlink() or not db.is_file():
-        raise click.ClickException("Expected a standalone SQLite snapshot")
-    for suffix in ("-wal", "-journal"):
-        sidecar = db.with_name(db.name + suffix)
-        if sidecar.is_symlink() or sidecar.exists():
-            raise click.ClickException("Use a closed snapshot without journals")
-    library = zotero_sqlite.default_library_id(db)
-    if library is None:
-        raise click.ClickException("No library in snapshot")
-    emit(ctx, zotero_sqlite.find_items_by_title(db, query, library_id=library, limit=limit, metadata_only=True))
+    try:
+        rows = zotero_sqlite.query_standalone_snapshot_metadata(db, query, limit=limit)
+    except zotero_sqlite.StandaloneSnapshotError as exc:
+        raise click.ClickException(str(exc)) from exc
+    emit(ctx, rows)
 
 
 @item.command("list")

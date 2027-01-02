@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import hashlib
+import ipaddress
 import json
+import os
 import re
 import time
 import urllib.error
@@ -17,9 +18,30 @@ from cli_anything.zotero.utils import zotero_http, zotero_sqlite
 
 _TREE_VIEW_ID_RE = re.compile(r"^[LC]\d+$")
 _PDF_MAGIC = b"%PDF-"
+_MAX_ATTACHMENT_BYTES = 52_428_800
+_MAX_REMOTE_REDIRECTS = 5
+_READ_CHUNK_BYTES = 65_536
+_ATTACHMENT_ROOT_ENV = "CLI_ANYTHING_ZOTERO_ATTACHMENT_ROOT"
 _ATTACHMENT_RESULT_CREATED = "created"
 _ATTACHMENT_RESULT_FAILED = "failed"
 _ATTACHMENT_RESULT_SKIPPED = "skipped_duplicate"
+_URL_IN_TEXT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+_LOOPBACK_RESERVED_PREFIXES = ("/connector", "/cli-bridge", "/api")
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_301(self, req, fp, code, msg, hdrs):  # noqa: ANN001
+        return fp
+
+    http_error_302 = http_error_301
+    http_error_303 = http_error_301
+    http_error_307 = http_error_301
+    http_error_308 = http_error_301
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
 def _require_connector(runtime: RuntimeContext) -> None:
@@ -295,6 +317,52 @@ def _normalize_url_for_dedupe(url: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), normalized_path, parsed.query, ""))
 
 
+def _redact_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return raw
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw.split("?", 1)[0] + ("?<redacted>" if "?" in raw else "")
+    hostname = parsed.hostname or ""
+    netloc = hostname
+    if ":" in hostname and not hostname.startswith("["):
+        netloc = f"[{hostname}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is not None and netloc:
+        netloc = f"{netloc}:{port}"
+    elif not netloc and parsed.netloc:
+        netloc = parsed.netloc.rsplit("@", 1)[-1]
+    query = "<redacted>" if parsed.query else ""
+    path = parsed.path
+    if "?" in path:
+        path = path.split("?", 1)[0]
+        query = "<redacted>"
+    rebuilt = urllib.parse.urlunsplit((parsed.scheme, netloc, path, query, ""))
+    if "?" in raw and not query and "?" not in rebuilt:
+        rebuilt = f"{rebuilt.split('#', 1)[0]}?<redacted>"
+    return rebuilt
+
+
+def _redact_error_text(text: str, *urls: str) -> str:
+    cleaned = text or ""
+    for raw_url in urls:
+        if not raw_url:
+            continue
+        cleaned = cleaned.replace(raw_url, _redact_url(raw_url))
+        try:
+            query = urllib.parse.urlsplit(raw_url).query
+        except ValueError:
+            query = ""
+        if query:
+            cleaned = cleaned.replace(query, "<redacted>")
+    return _URL_IN_TEXT_RE.sub(lambda m: _redact_url(m.group(0)), cleaned)
+
+
 def _attachment_result(
     *,
     item_index: int,
@@ -303,16 +371,21 @@ def _attachment_result(
     status: str,
     error: str | None = None,
 ) -> dict[str, Any]:
+    source = (
+        _redact_url(descriptor["source"])
+        if descriptor["source_type"] == "url"
+        else descriptor["source"]
+    )
     payload = {
         "item_index": item_index,
         "parent_connector_id": parent_connector_id,
         "source_type": descriptor["source_type"],
-        "source": descriptor["source"],
+        "source": source,
         "title": descriptor["title"],
         "status": status,
     }
     if error is not None:
-        payload["error"] = error
+        payload["error"] = _redact_error_text(error, descriptor["source"])
     return payload
 
 
@@ -325,37 +398,243 @@ def _attachment_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _ensure_pdf_bytes(content: bytes, *, source: str) -> None:
+def _ensure_pdf_bytes(content: bytes, *, source: str, require_eof: bool = False) -> None:
     if not content.startswith(_PDF_MAGIC):
         raise RuntimeError(f"Attachment source is not a PDF: {source}")
+    if require_eof and b"%%EOF" not in content[-1024:]:
+        raise RuntimeError(f"Attachment PDF is truncated (missing %%EOF): {source}")
 
 
-def _read_local_pdf(path_text: str) -> tuple[bytes, str]:
-    path = Path(path_text).expanduser()
-    if not path.exists():
-        raise FileNotFoundError(f"Attachment file not found: {path}")
-    resolved = path.resolve()
+def _resolve_allowed_roots(
+    explicit_root: str | Path | None = None,
+    *,
+    default_roots: list[Path] | None = None,
+) -> list[Path] | None:
+    if explicit_root is not None:
+        return [Path(explicit_root).expanduser().resolve()]
+    env_root = os.environ.get(_ATTACHMENT_ROOT_ENV, "").strip()
+    if env_root:
+        return [Path(env_root).expanduser().resolve()]
+    if default_roots:
+        roots: list[Path] = []
+        for candidate in default_roots:
+            resolved = candidate.expanduser().resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        return roots
+    return None
+
+
+def _resolve_confined_local_path(
+    path_text: str,
+    *,
+    allowed_roots: list[Path] | None = None,
+) -> tuple[Path, Path]:
+    raw = Path(path_text).expanduser()
+    if allowed_roots:
+        candidate = raw if raw.is_absolute() else (allowed_roots[0] / raw)
+        if candidate.is_symlink():
+            raise RuntimeError(f"Attachment symlink is not allowed: {path_text}")
+        resolved = candidate.resolve()
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            raise RuntimeError(f"Attachment path is outside allowed import root: {path_text}")
+        return candidate, resolved
+    if ".." in raw.parts:
+        raise RuntimeError(f"Attachment path traversal is not allowed: {path_text}")
+    if raw.is_symlink():
+        raise RuntimeError(f"Attachment symlink is not allowed: {path_text}")
+    return raw, raw.resolve()
+
+
+def _read_local_pdf(
+    path_text: str,
+    *,
+    allowed_roots: list[Path] | None = None,
+) -> tuple[bytes, str]:
+    candidate, resolved = _resolve_confined_local_path(path_text, allowed_roots=allowed_roots)
+    if not resolved.exists():
+        raise FileNotFoundError(f"Attachment file not found: {candidate}")
+    if not resolved.is_file():
+        raise RuntimeError(f"Attachment path is not a regular file: {candidate}")
     content = resolved.read_bytes()
     _ensure_pdf_bytes(content, source=str(resolved))
     return content, resolved.as_uri()
 
 
+def _validate_remote_url(url: str, *, allow_loopback: bool) -> bool:
+    safe_url = _redact_url(url)
+    if not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise RuntimeError(f"Invalid attachment URL: {safe_url}")
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise RuntimeError(f"Unsupported attachment URL scheme ({scheme or 'empty'}): {safe_url}")
+    if parsed.username or parsed.password:
+        raise RuntimeError(f"Attachment URL must not embed credentials: {safe_url}")
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise RuntimeError(f"Attachment URL is missing a host: {safe_url}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise RuntimeError(f"Attachment URL has an invalid port: {safe_url}") from exc
+    if hostname == "metadata.google.internal" or hostname.endswith(".internal"):
+        raise RuntimeError(f"Disallowed internal attachment URL host: {safe_url}")
+
+    is_loopback = False
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        is_loopback = True
+    else:
+        try:
+            ip = ipaddress.ip_address(hostname)
+        except ValueError:
+            if not _HOSTNAME_RE.match(hostname):
+                raise RuntimeError(f"Invalid attachment URL hostname: {safe_url}")
+        else:
+            if ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+                raise RuntimeError(f"Disallowed attachment URL address: {safe_url}")
+            if ip.is_loopback:
+                is_loopback = True
+            elif ip.is_private:
+                raise RuntimeError(f"Disallowed private attachment URL address: {safe_url}")
+
+    if is_loopback:
+        if not allow_loopback:
+            raise RuntimeError(f"Unsafe attachment redirect to loopback target: {safe_url}")
+        path_lower = (parsed.path or "/").lower()
+        for prefix in _LOOPBACK_RESERVED_PREFIXES:
+            if path_lower == prefix or path_lower.startswith(f"{prefix}/"):
+                raise RuntimeError(f"Disallowed loopback attachment endpoint: {safe_url}")
+    return is_loopback
+
+
+def _same_host_port(url_a: str, url_b: str) -> bool:
+    pa = urllib.parse.urlsplit(url_a)
+    pb = urllib.parse.urlsplit(url_b)
+    return (pa.scheme.lower(), (pa.hostname or "").lower(), pa.port) == (
+        pb.scheme.lower(),
+        (pb.hostname or "").lower(),
+        pb.port,
+    )
+
+
+def _open_single_hop(request: urllib.request.Request, *, timeout: int):
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        return urllib.request.urlopen(request, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+
+
 def _download_remote_pdf(url: str, *, delay_ms: int, timeout: int) -> bytes:
+    initial_is_loopback = _validate_remote_url(url, allow_loopback=True)
     if delay_ms:
         time.sleep(delay_ms / 1000)
-    request = urllib.request.Request(url, headers={"Accept": "application/pdf,application/octet-stream;q=0.9,*/*;q=0.1"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            status = getattr(response, "status", response.getcode())
-            if int(status) != 200:
-                raise RuntimeError(f"Attachment download returned HTTP {status}: {url}")
-            content = response.read()
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Attachment download returned HTTP {exc.code}: {url}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Attachment download failed for {url}: {exc.reason}") from exc
-    _ensure_pdf_bytes(content, source=url)
-    return content
+
+    current_url = url
+    visited_urls: list[str] = [url]
+    for hop in range(_MAX_REMOTE_REDIRECTS + 1):
+        request = urllib.request.Request(
+            current_url,
+            headers={"Accept": "application/pdf,application/octet-stream;q=0.9,*/*;q=0.1"},
+        )
+        try:
+            response = _open_single_hop(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code in {301, 302, 303, 307, 308} and exc.headers is not None:
+                location = exc.headers.get("Location")
+                if location:
+                    if hop >= _MAX_REMOTE_REDIRECTS:
+                        raise RuntimeError(
+                            f"Attachment download exceeded redirect limit ({_MAX_REMOTE_REDIRECTS}): {_redact_url(url)}"
+                        ) from exc
+                    next_url = urllib.parse.urljoin(current_url, location)
+                    visited_urls.append(next_url)
+                    if urllib.parse.urlsplit(current_url).scheme.lower() == "https" and urllib.parse.urlsplit(next_url).scheme.lower() != "https":
+                        raise RuntimeError(
+                            f"Unsafe attachment redirect scheme downgrade: {_redact_url(next_url)}"
+                        ) from exc
+                    _validate_remote_url(
+                        next_url,
+                        allow_loopback=initial_is_loopback and _same_host_port(url, next_url),
+                    )
+                    current_url = next_url
+                    continue
+            raise RuntimeError(f"Attachment download returned HTTP {exc.code}: {_redact_url(current_url)}") from exc
+        except urllib.error.URLError as exc:
+            reason = _redact_error_text(str(exc.reason), *visited_urls)
+            raise RuntimeError(f"Attachment download failed for {_redact_url(current_url)}: {reason}") from exc
+
+        try:
+            status = int(getattr(response, "status", None) or response.getcode())
+            if status in {301, 302, 303, 307, 308}:
+                headers = getattr(response, "headers", None)
+                location = headers.get("Location") if headers is not None else None
+                if not location:
+                    raise RuntimeError(f"Attachment redirect missing Location header: {_redact_url(current_url)}")
+                if hop >= _MAX_REMOTE_REDIRECTS:
+                    raise RuntimeError(
+                        f"Attachment download exceeded redirect limit ({_MAX_REMOTE_REDIRECTS}): {_redact_url(url)}"
+                    )
+                next_url = urllib.parse.urljoin(current_url, location)
+                visited_urls.append(next_url)
+                if urllib.parse.urlsplit(current_url).scheme.lower() == "https" and urllib.parse.urlsplit(next_url).scheme.lower() != "https":
+                    raise RuntimeError(f"Unsafe attachment redirect scheme downgrade: {_redact_url(next_url)}")
+                _validate_remote_url(
+                    next_url,
+                    allow_loopback=initial_is_loopback and _same_host_port(url, next_url),
+                )
+                current_url = next_url
+                continue
+
+            if status != 200:
+                raise RuntimeError(f"Attachment download returned HTTP {status}: {_redact_url(current_url)}")
+
+            headers = getattr(response, "headers", None)
+            declared_length: int | None = None
+            if headers is not None:
+                raw_cl = headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip() != "":
+                    try:
+                        declared_length = int(str(raw_cl).strip())
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            f"Invalid Content-Length header from {_redact_url(current_url)}"
+                        ) from exc
+                    if declared_length < 0:
+                        raise RuntimeError(
+                            f"Negative Content-Length header from {_redact_url(current_url)}"
+                        )
+                    if declared_length > _MAX_ATTACHMENT_BYTES:
+                        raise RuntimeError(
+                            f"Attachment exceeds maximum size ({_MAX_ATTACHMENT_BYTES} bytes): {_redact_url(current_url)}"
+                        )
+
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                to_read = min(_READ_CHUNK_BYTES, _MAX_ATTACHMENT_BYTES + 1 - total)
+                chunk = response.read(to_read)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > _MAX_ATTACHMENT_BYTES:
+                    raise RuntimeError(
+                        f"Attachment exceeds maximum size ({_MAX_ATTACHMENT_BYTES} bytes): {_redact_url(current_url)}"
+                    )
+            content = b"".join(chunks)
+            if declared_length is not None and len(content) < declared_length:
+                raise RuntimeError(
+                    f"Attachment download truncated ({len(content)} of {declared_length} bytes): {_redact_url(current_url)}"
+                )
+        finally:
+            close_fn = getattr(response, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        _ensure_pdf_bytes(content, source=_redact_url(current_url), require_eof=True)
+        return content
+
+    raise RuntimeError(f"Attachment download exceeded redirect limit ({_MAX_REMOTE_REDIRECTS}): {_redact_url(url)}")
 
 
 def _perform_attachment_upload(
@@ -364,9 +643,11 @@ def _perform_attachment_upload(
     session_id: str,
     connector_items: list[dict[str, Any]],
     plans: list[dict[str, Any]],
+    allowed_roots: list[Path] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    effective_roots = allowed_roots if allowed_roots is not None else _resolve_allowed_roots()
     results: list[dict[str, Any]] = []
-    seen_by_item: dict[str, dict[str, set[str]]] = {}
+    seen_by_item: dict[str, dict[str, Any]] = {}
     for plan in plans:
         item_index = int(plan["index"])
         attachments = list(plan.get("attachments") or [])
@@ -419,12 +700,16 @@ def _perform_attachment_upload(
 
         dedupe_state = seen_by_item.setdefault(
             str(parent_connector_id),
-            {"paths": set(), "urls": set(), "hashes": set()},
+            {"paths": set(), "urls": set(), "small_blobs": {}},
         )
         for descriptor in attachments:
             try:
                 if descriptor["source_type"] == "file":
-                    canonical_path = str(Path(descriptor["source"]).expanduser().resolve())
+                    _, resolved_path = _resolve_confined_local_path(
+                        descriptor["source"],
+                        allowed_roots=effective_roots,
+                    )
+                    canonical_path = str(resolved_path)
                     if canonical_path in dedupe_state["paths"]:
                         results.append(
                             _attachment_result(
@@ -435,7 +720,10 @@ def _perform_attachment_upload(
                             )
                         )
                         continue
-                    content, metadata_url = _read_local_pdf(descriptor["source"])
+                    content, metadata_url = _read_local_pdf(
+                        descriptor["source"],
+                        allowed_roots=effective_roots,
+                    )
                 else:
                     normalized_url = _normalize_url_for_dedupe(descriptor["source"])
                     if normalized_url in dedupe_state["urls"]:
@@ -455,17 +743,19 @@ def _perform_attachment_upload(
                     )
                     metadata_url = descriptor["source"]
 
-                content_hash = hashlib.sha256(content).hexdigest()
-                if content_hash in dedupe_state["hashes"]:
-                    results.append(
-                        _attachment_result(
-                            item_index=item_index,
-                            parent_connector_id=parent_connector_id,
-                            descriptor=descriptor,
-                            status=_ATTACHMENT_RESULT_SKIPPED,
+                is_small = len(content) <= _MAX_ATTACHMENT_BYTES
+                if is_small:
+                    same_size_blobs: list[bytes] = dedupe_state["small_blobs"].get(len(content), [])
+                    if any(existing == content for existing in same_size_blobs):
+                        results.append(
+                            _attachment_result(
+                                item_index=item_index,
+                                parent_connector_id=parent_connector_id,
+                                descriptor=descriptor,
+                                status=_ATTACHMENT_RESULT_SKIPPED,
+                            )
                         )
-                    )
-                    continue
+                        continue
 
                 zotero_http.connector_save_attachment(
                     runtime.environment.port,
@@ -476,7 +766,8 @@ def _perform_attachment_upload(
                     content=content,
                     timeout=int(descriptor["timeout"]),
                 )
-                dedupe_state["hashes"].add(content_hash)
+                if is_small:
+                    dedupe_state["small_blobs"].setdefault(len(content), []).append(content)
                 if descriptor["source_type"] == "file":
                     dedupe_state["paths"].add(canonical_path)
                 else:
@@ -496,7 +787,7 @@ def _perform_attachment_upload(
                         parent_connector_id=parent_connector_id,
                         descriptor=descriptor,
                         status=_ATTACHMENT_RESULT_FAILED,
-                        error=str(exc),
+                        error=_redact_error_text(str(exc), descriptor["source"]),
                     )
                 )
     return _attachment_summary(results), results
@@ -556,6 +847,7 @@ def import_file(
     attachment_timeout: int = 60,
     connector_timeout: int = 120,
     split_bib: bool = True,
+    attachment_root: str | Path | None = None,
 ) -> dict[str, Any]:
     _require_connector(runtime)
     source_path = Path(path).expanduser()
@@ -563,6 +855,10 @@ def import_file(
         raise FileNotFoundError(f"Import file not found: {source_path}")
     content = _read_text_file(source_path)
     manifest_path = Path(attachments_manifest).expanduser() if attachments_manifest is not None else None
+    default_roots = [source_path.resolve().parent]
+    if manifest_path is not None:
+        default_roots.insert(0, manifest_path.resolve().parent)
+    allowed_roots = _resolve_allowed_roots(attachment_root, default_roots=default_roots)
     plans = (
         _read_attachment_manifest(
             manifest_path,
@@ -581,9 +877,11 @@ def import_file(
         ".csv": "text/csv",
     }
     ct = _content_types.get(source_path.suffix.lower(), "text/plain")
-    entry_count = _count_bibtex_entries(content) if ct == "text/x-bibtex" else 1
-    # Large multi-entry BibTeX files frequently exceed a single connector call.
-    if split_bib and ct == "text/x-bibtex" and entry_count > 1:
+    bib_entries, bib_has_macros = _analyze_bibtex(content) if ct == "text/x-bibtex" else ([], False)
+    entry_count = len(bib_entries) if ct == "text/x-bibtex" else 1
+    # Large multi-entry BibTeX files frequently exceed a single connector call;
+    # preserve whole-batch parsing when @string/@preamble macros are present.
+    if split_bib and ct == "text/x-bibtex" and entry_count > 1 and not bib_has_macros:
         return _import_bibtex_entries(
             runtime,
             content,
@@ -593,6 +891,7 @@ def import_file(
             session=session,
             plans=plans,
             connector_timeout=connector_timeout,
+            allowed_roots=allowed_roots,
         )
 
     session_id = _session_id("import-file")
@@ -616,6 +915,7 @@ def import_file(
         session_id=session_id,
         connector_items=imported,
         plans=plans,
+        allowed_roots=allowed_roots,
     )
     return {
         "action": "import_file",
@@ -642,11 +942,16 @@ def import_json(
     session: dict[str, Any] | None = None,
     attachment_delay_ms: int = 0,
     attachment_timeout: int = 60,
+    attachment_root: str | Path | None = None,
 ) -> dict[str, Any]:
     _require_connector(runtime)
     source_path = Path(path).expanduser()
     if not source_path.exists():
         raise FileNotFoundError(f"Import JSON file not found: {source_path}")
+    allowed_roots = _resolve_allowed_roots(
+        attachment_root,
+        default_roots=[source_path.resolve().parent],
+    )
     items = _read_json_items(source_path)
     items, plans = _extract_inline_attachment_plans(
         items,
@@ -668,6 +973,7 @@ def import_json(
         session_id=session_id,
         connector_items=items,
         plans=plans,
+        allowed_roots=allowed_roots,
     )
     # Detect format label for agents
     try:
@@ -703,7 +1009,7 @@ def import_json(
 # ── DOI helpers / robust import ──────────────────────────────────────
 
 _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"'<>]+", re.I)
-_BIBTEX_ENTRY_RE = re.compile(r"(?m)^\s*@\w+\s*\{")
+_BIBTEX_HEAD_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_:-]*)\s*([{(])")
 
 
 def normalize_doi(doi: str) -> str:
@@ -715,24 +1021,112 @@ def normalize_doi(doi: str) -> str:
     return text
 
 
+def _analyze_bibtex(content: str) -> tuple[list[str], bool]:
+    """Parse top-level BibTeX blocks with nested brace/quote awareness.
+
+    Returns ``(bibliographic_entries, has_macros_or_preamble)``.
+    Raises ``RuntimeError`` when braces, quotes, or top-level ``@`` directives
+    are unbalanced/ambiguous rather than slicing corrupted fragments.
+    """
+    text = content or ""
+    entries: list[str] = []
+    has_macros = False
+    i = 0
+    n = len(text)
+    saw_at = False
+
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "%":
+            newline = text.find("\n", i)
+            i = n if newline == -1 else newline + 1
+            continue
+        if ch in "{}":
+            raise RuntimeError("Ambiguous BibTeX syntax: unbalanced braces at top level")
+        if ch != "@":
+            i += 1
+            continue
+
+        saw_at = True
+        head = _BIBTEX_HEAD_RE.match(text, i)
+        if not head:
+            raise RuntimeError("Ambiguous BibTeX syntax: malformed @ entry header")
+        entry_type = head.group(1).lower()
+        open_ch = head.group(2)
+        if open_ch == "(":
+            has_macros = True
+
+        j = head.end()
+        brace_depth = 1 if open_ch == "{" else 0
+        paren_depth = 1 if open_ch == "(" else 0
+        outer_brace_floor = 1 if open_ch == "{" else 0
+        in_quotes = False
+        closed = False
+
+        while j < n:
+            c = text[j]
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == '"' and brace_depth <= outer_brace_floor:
+                in_quotes = not in_quotes
+                j += 1
+                continue
+            if not in_quotes:
+                if c == "{":
+                    brace_depth += 1
+                elif c == "}":
+                    brace_depth -= 1
+                    if brace_depth < 0:
+                        raise RuntimeError("Ambiguous BibTeX syntax: unbalanced closing brace")
+                    if open_ch == "{" and brace_depth == 0:
+                        j += 1
+                        closed = True
+                        break
+                elif open_ch == "(" and brace_depth == 0:
+                    if c == "(":
+                        paren_depth += 1
+                    elif c == ")":
+                        paren_depth -= 1
+                        if paren_depth == 0:
+                            j += 1
+                            closed = True
+                            break
+                elif c == "#" and brace_depth == outer_brace_floor:
+                    has_macros = True
+            j += 1
+
+        if not closed or in_quotes or brace_depth != 0 or paren_depth != 0:
+            raise RuntimeError("Ambiguous BibTeX syntax: unbalanced braces or quotes")
+
+        raw_entry = text[i:j].strip()
+        if entry_type in {"string", "preamble"}:
+            has_macros = True
+        elif entry_type != "comment" and raw_entry:
+            entries.append(raw_entry)
+        i = j
+
+    if not saw_at:
+        stripped = text.strip()
+        return ([stripped] if stripped else []), False
+    return entries, has_macros
+
+
 def _count_bibtex_entries(content: str) -> int:
-    return len(_BIBTEX_ENTRY_RE.findall(content or ""))
+    entries, _ = _analyze_bibtex(content)
+    return len(entries)
 
 
 def _split_bibtex_entries(content: str) -> list[str]:
-    """Split a BibTeX file into individual entry strings."""
+    """Split a BibTeX file into individual entry strings (or preserve macro batch)."""
     text = content or ""
-    matches = list(_BIBTEX_ENTRY_RE.finditer(text))
-    if not matches:
+    entries, has_macros = _analyze_bibtex(text)
+    if has_macros:
         stripped = text.strip()
         return [stripped] if stripped else []
-    entries: list[str] = []
-    for index, match in enumerate(matches):
-        start = match.start()
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        entry = text[start:end].strip()
-        if entry:
-            entries.append(entry)
     return entries
 
 
@@ -773,6 +1167,7 @@ def _import_bibtex_entries(
     session: dict[str, Any] | None,
     plans: list[dict[str, Any]],
     connector_timeout: int,
+    allowed_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     entries = _split_bibtex_entries(content)
     target = _resolve_target(runtime, collection_ref, session=session)
@@ -804,6 +1199,7 @@ def _import_bibtex_entries(
                     session_id=session_id,
                     connector_items=imported,
                     plans=plans,
+                    allowed_roots=allowed_roots,
                 )
                 attachment_results.extend(part_results)
             all_items.extend(imported)
